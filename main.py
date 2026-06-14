@@ -7,40 +7,80 @@ from PyQt5.QtWidgets import (
     QFrame
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from db import init_db, get_all_books, get_book_chapters, get_rank_books, clean_all_data, get_book_info
+from db import init_db, get_all_books, get_book_chapters, get_rank_books, clean_all_data, clear_rank_by_source, get_book_info
 from crawler import crawl_rank_list, crawl_book_detail
+from crawlers.feilu import crawl_rank_list as feilu_rank_list, crawl_book_detail as feilu_book_detail
+from crawlers.qimao import crawl_rank_list as qimao_rank_list, crawl_book_detail as qimao_book_detail
 from llm_client import chat_stream, has_api_key, save_api_key
 
 
-class CrawlRankThread(QThread):
-    """榜单爬取线程"""
+# ==================== 排行榜爬取线程 ====================
+
+class FanqieRankThread(QThread):
+    """番茄新书榜爬取线程"""
     progress = pyqtSignal(str)
     finished = pyqtSignal(list)
     error = pyqtSignal(str)
 
     def run(self):
         try:
-            self.progress.emit("正在抓取新书榜，请耐心等待...")
+            self.progress.emit("正在抓取番茄新书榜，请耐心等待...")
             books = crawl_rank_list()
             self.finished.emit(books)
         except Exception as e:
-            self.error.emit(f"榜单抓取出错: {str(e)}")
+            self.error.emit(f"番茄榜单抓取出错: {str(e)}")
+
+
+class FeiluRankThread(QThread):
+    """飞卢排行榜爬取线程"""
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(list)
+    error = pyqtSignal(str)
+
+    def run(self):
+        try:
+            self.progress.emit("正在抓取飞卢排行榜，请耐心等待...")
+            books = feilu_rank_list()
+            self.finished.emit(books)
+        except Exception as e:
+            self.error.emit(f"飞卢榜单抓取出错: {str(e)}")
+
+
+class QimaoRankThread(QThread):
+    """七猫排行榜爬取线程"""
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(list)
+    error = pyqtSignal(str)
+
+    def run(self):
+        try:
+            self.progress.emit("正在抓取七猫排行榜...")
+            books = qimao_rank_list()
+            self.finished.emit(books)
+        except Exception as e:
+            self.error.emit(f"七猫榜单抓取出错: {str(e)}")
 
 
 class CrawlBookThread(QThread):
-    """单本书爬取线程"""
+    """单本书爬取线程（适配多平台）"""
     progress = pyqtSignal(str)
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
 
-    def __init__(self, book_url):
+    def __init__(self, book_url, source="fanqie"):
         super().__init__()
         self.book_url = book_url
+        self.source = source
 
     def run(self):
         try:
             self.progress.emit("正在抓取书籍详情与前10章...")
-            book_info = crawl_book_detail(self.book_url, chapter_limit=10)
+            if self.source == "feilu":
+                book_info = feilu_book_detail(self.book_url, chapter_limit=10)
+            elif self.source == "qimao":
+                book_info = qimao_book_detail(self.book_url, chapter_limit=10)
+            else:
+                book_info = crawl_book_detail(self.book_url, chapter_limit=10)
             self.finished.emit(book_info)
         except Exception as e:
             self.error.emit(f"书籍抓取出错: {str(e)}")
@@ -83,11 +123,32 @@ class MainWindow(QMainWindow):
         left_splitter = QSplitter(Qt.Vertical)
 
         # 排行榜面板
-        rank_group = QGroupBox("📊 新书排行榜")
+        rank_group = QGroupBox("排行榜")
         rank_layout = QVBoxLayout(rank_group)
 
-        self.btn_crawl_rank = QPushButton("🔄 抓取番茄新书榜")
-        self.btn_crawl_rank.clicked.connect(self.start_crawl_rank)
+        # 平台按钮行
+        btn_layout = QHBoxLayout()
+        self.btn_crawl_fanqie = QPushButton("番茄新书榜")
+        self.btn_crawl_feilu = QPushButton("飞卢排行榜")
+        self.btn_crawl_qimao = QPushButton("七猫排行榜")
+
+        for btn in [self.btn_crawl_fanqie, self.btn_crawl_feilu, self.btn_crawl_qimao]:
+            btn.setStyleSheet("""
+                QPushButton {
+                    padding: 6px 8px;
+                    background: #f0f4ff;
+                    border: 1px solid #c0d0ff;
+                    border-radius: 4px;
+                    font-size: 12px;
+                }
+                QPushButton:hover { background: #dde6ff; }
+                QPushButton:disabled { background: #eee; color: #999; }
+            """)
+            btn_layout.addWidget(btn)
+
+        self.btn_crawl_fanqie.clicked.connect(self.start_crawl_fanqie)
+        self.btn_crawl_feilu.clicked.connect(self.start_crawl_feilu)
+        self.btn_crawl_qimao.clicked.connect(self.start_crawl_qimao)
 
         self.rank_progress = QLabel("")
         self.rank_progress.setStyleSheet("color: #666; font-size: 12px;")
@@ -99,7 +160,7 @@ class MainWindow(QMainWindow):
             QListWidget::item:hover { background: #f0f0ff; }
         """)
 
-        rank_layout.addWidget(self.btn_crawl_rank)
+        rank_layout.addLayout(btn_layout)
         rank_layout.addWidget(self.rank_progress)
         rank_layout.addWidget(self.rank_list)
 
@@ -131,10 +192,10 @@ class MainWindow(QMainWindow):
         self.detail_text = QTextEdit()
         self.detail_text.setReadOnly(True)
         self.detail_text.setPlaceholderText(
-            "操作说明：\n"
-            "1. 点击上方「抓取番茄新书榜」获取最新新书排行\n"
-            "2. 双击排行榜中的书籍即可拆书（抓取详情+前10章）\n"
-            "3. 已拆完的书籍可在下方「已拆书籍」列表中双击查看"
+            "\u64cd\u4f5c\u8bf4\u660e\uff1a\n"
+            "1. \u70b9\u51fb\u4e0a\u65b9\u6309\u94ae\u6293\u53d6\u5404\u5e73\u53f0\u6392\u884c\u699c\n"
+            "2. \u53cc\u51fb\u6392\u884c\u699c\u4e2d\u7684\u4e66\u7c4d\u5373\u53ef\u62c6\u4e66\uff08\u6293\u53d6\u8be6\u60c5+\u524d10\u7ae0\uff09\n"
+            "3. \u5df2\u62c6\u5b8c\u7684\u4e66\u7c4d\u53ef\u5728\u4e0b\u65b9\u300c\u5df2\u62c6\u4e66\u7c4d\u300d\u5217\u8868\u4e2d\u53cc\u51fb\u67e5\u770b"
         )
 
         content_layout.addWidget(self.content_title)
@@ -248,14 +309,14 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(left_splitter)
         main_layout.addWidget(right_splitter, 1)
 
-        # 自动清除旧数据并重新抓取
+        # 自动清除旧数据并重新抓取（默认抓取番茄）
         self.detail_text.setText("⏳ 正在清除旧数据并重新抓取排行榜...")
-        self.start_crawl_rank()
+        self.start_crawl_fanqie()
 
-    def load_rank_books(self):
-        """加载排行榜缓存"""
+    def load_rank_books(self, source="fanqie"):
+        """加载指定来源的排行榜缓存"""
         self.rank_list.clear()
-        books = get_rank_books()
+        books = get_rank_books(source=source)
         for b in books:
             display = f"[{b['category_label']}] {b['rank']}. {b['title']} - {b['author']}"
             item = QListWidgetItem(display)
@@ -266,57 +327,114 @@ class MainWindow(QMainWindow):
         """加载本地已拆书籍"""
         self.saved_list.clear()
         books = get_all_books()
-        for book_id, title, author in books:
-            item = QListWidgetItem(f"{title} - {author}")
+        for row in books:
+            book_id = row[0]
+            title = row[1]
+            author = row[2]
+            source = row[3] if len(row) > 3 else ""
+            tag = {"fanqie": "番茄", "feilu": "飞卢", "qimao": "七猫"}.get(source, source)
+            item = QListWidgetItem(f"[{tag}] {title} - {author}")
             item.setData(Qt.UserRole, book_id)
             self.saved_list.addItem(item)
 
-    def start_crawl_rank(self):
-        # 清理旧数据
-        clean_all_data()
-        self.rank_list.clear()
-        self.saved_list.clear()
-        self.btn_crawl_rank.setEnabled(False)
-        self.btn_crawl_rank.setText("⏳ 抓取中...")
-        self.rank_progress.setText("正在抓取全部分类新书榜...")
-        self.detail_text.setText("正在抓取排行榜数据，请稍候...\n\n提示：首次运行需要下载渲染页面，约需10-30秒。")
+    def _set_buttons_enabled(self, enabled):
+        """启用/禁用排行榜所有按钮"""
+        self.btn_crawl_fanqie.setEnabled(enabled)
+        self.btn_crawl_feilu.setEnabled(enabled)
+        self.btn_crawl_qimao.setEnabled(enabled)
 
-        self.rank_thread = CrawlRankThread()
+    def start_crawl_fanqie(self):
+        """抓取番茄新书榜"""
+        clear_rank_by_source("fanqie")
+        self.rank_list.clear()
+        self._set_buttons_enabled(False)
+        self.btn_crawl_fanqie.setText("⏳ 抓取中...")
+        self.rank_progress.setText("正在抓取番茄新书榜...")
+        self.detail_text.setText("正在抓取番茄新书榜数据，请稍候...")
+
+        self._current_rank_source = "fanqie"
+        self.rank_thread = FanqieRankThread()
+        self.rank_thread.progress.connect(self.rank_progress.setText)
+        self.rank_thread.finished.connect(self.on_rank_finished)
+        self.rank_thread.error.connect(self.on_crawl_error)
+        self.rank_thread.start()
+
+    def start_crawl_feilu(self):
+        """抓取飞卢排行榜"""
+        clear_rank_by_source("feilu")
+        self.rank_list.clear()
+        self._set_buttons_enabled(False)
+        self.btn_crawl_feilu.setText("⏳ 抓取中...")
+        self.rank_progress.setText("正在抓取飞卢排行榜...")
+        self.detail_text.setText("正在抓取飞卢排行榜数据，请稍候...")
+
+        self._current_rank_source = "feilu"
+        self.rank_thread = FeiluRankThread()
+        self.rank_thread.progress.connect(self.rank_progress.setText)
+        self.rank_thread.finished.connect(self.on_rank_finished)
+        self.rank_thread.error.connect(self.on_crawl_error)
+        self.rank_thread.start()
+
+    def start_crawl_qimao(self):
+        """抓取七猫排行榜"""
+        clear_rank_by_source("qimao")
+        self.rank_list.clear()
+        self._set_buttons_enabled(False)
+        self.btn_crawl_qimao.setText("⏳ 抓取中...")
+        self.rank_progress.setText("正在抓取七猫排行榜...")
+        self.detail_text.setText("正在抓取七猫排行榜数据，请稍候...")
+
+        self._current_rank_source = "qimao"
+        self.rank_thread = QimaoRankThread()
         self.rank_thread.progress.connect(self.rank_progress.setText)
         self.rank_thread.finished.connect(self.on_rank_finished)
         self.rank_thread.error.connect(self.on_crawl_error)
         self.rank_thread.start()
 
     def on_rank_finished(self, book_list):
-        self.rank_progress.setText(f"✅ 抓取完成，共 {len(book_list)} 本书")
-        self.btn_crawl_rank.setEnabled(True)
-        self.btn_crawl_rank.setText("🔄 抓取番茄新书榜")
-        self.load_rank_books()
-        self.detail_text.setText(f"新书榜抓取完成！\n共获取 {len(book_list)} 本书。\n\n双击任意书籍开始拆书。")
+        source = self._current_rank_source
+        names = {"fanqie": "番茄新书榜", "feilu": "飞卢排行榜", "qimao": "七猫排行榜"}
+        self.rank_progress.setText(f"\u2705 {names.get(source, source)} 抓取完成，共 {len(book_list)} 本书")
+        self._set_buttons_enabled(True)
+        if source == "fanqie":
+            self.btn_crawl_fanqie.setText("\u91cd\u65b0\u6293\u53d6")
+        elif source == "feilu":
+            self.btn_crawl_feilu.setText("\u91cd\u65b0\u6293\u53d6")
+        elif source == "qimao":
+            self.btn_crawl_qimao.setText("\u91cd\u65b0\u6293\u53d6")
+        self.load_rank_books(source=source)
+        self.detail_text.setText(f"{names.get(source, source)} \u6293\u53d6\u5b8c\u6210\uff01\n\u5171\u83b7\u53d6 {len(book_list)} \u672c\u4e66\u3002\n\n\u53cc\u51fb\u4efb\u610f\u4e66\u7c4d\u5f00\u59cb\u62c6\u4e66\u3002")
 
     def on_crawl_error(self, msg):
-        QMessageBox.warning(self, "抓取出错", msg)
-        self.btn_crawl_rank.setEnabled(True)
-        self.btn_crawl_rank.setText("🔄 抓取番茄新书榜")
-        self.rank_progress.setText("❌ 抓取失败")
+        QMessageBox.warning(self, "\u6293\u53d6\u51fa\u9519", msg)
+        self._set_buttons_enabled(True)
+        source = getattr(self, '_current_rank_source', 'fanqie')
+        if source == "fanqie":
+            self.btn_crawl_fanqie.setText("\u756a\u8304\u65b0\u4e66\u5e2e")
+        elif source == "feilu":
+            self.btn_crawl_feilu.setText("\u98de\u5362\u6392\u884c\u699c")
+        elif source == "qimao":
+            self.btn_crawl_qimao.setText("\u4e03\u732b\u6392\u884c\u699c")
+        self.rank_progress.setText("\u274c \u6293\u53d6\u5931\u8d25")
 
     def on_rank_book_selected(self, item):
         """双击排行榜书籍 -> 开始拆书"""
         book_data = item.data(Qt.UserRole)
         book_url = book_data["book_url"]
+        source = book_data.get("source", "fanqie")
+        tag = {"fanqie": "番茄", "feilu": "飞卢", "qimao": "七猫"}.get(source, source)
 
-        self.content_title.setText(f"📖 正在拆书: {book_data['title']}")
+        self.content_title.setText(f"\ud83d\udcd6 \u6b63\u5728\u62c6\u4e66: [{tag}] {book_data['title']}")
         self.detail_text.setText(
-            f"📖 {book_data['title']}\n"
-            f"✍️ 作者: {book_data['author']}\n"
-            f"📂 分类: {book_data['category_label']}\n"
-            f"🏆 排行: {book_data['rank']}\n"
-            f"📊 状态: {book_data['status']} | {book_data['reader_count']}\n"
-            f"🔗 链接: {book_url}\n\n"
-            f"⏳ 正在抓取详情与前10章内容，请耐心等待（约需30-60秒）..."
+            f"\ud83d\udcd6 [{tag}] {book_data['title']}\n"
+            f"\u270d\ufe0f \u4f5c\u8005: {book_data['author']}\n"
+            f"\ud83d\udcc2 \u5206\u7c7b: {book_data['category_label']}\n"
+            f"\ud83c\udfc6 \u6392\u884c: {book_data['rank']}\n"
+            f"\ud83d\udd17 \u94fe\u63a5: {book_url}\n\n"
+            f"\u23f3 \u6b63\u5728\u6293\u53d6\u8be6\u60c5\u4e0e\u524d10\u7ae0\u5185\u5bb9\uff0c\u8bf7\u8010\u5fc3\u7b49\u5f85\uff08\u7ea6\u970930-60\u79d2\uff09..."
         )
 
-        self.book_thread = CrawlBookThread(book_url)
+        self.book_thread = CrawlBookThread(book_url, source=source)
         self.book_thread.progress.connect(lambda msg: self.detail_text.append(f"\n{msg}"))
         self.book_thread.finished.connect(self.on_book_crawled)
         self.book_thread.error.connect(self.on_crawl_error)
@@ -343,9 +461,14 @@ class MainWindow(QMainWindow):
         # 获取书籍信息
         books = get_all_books()
         title = "书籍内容"
-        for bid, t, a in books:
+        for row in books:
+            bid = row[0]
             if bid == book_id:
-                title = f"📖 {t} - {a}"
+                t = row[1]
+                a = row[2]
+                s = row[3] if len(row) > 3 else ""
+                tag = {"fanqie": "\u756a\u8304", "feilu": "\u98de\u5362", "qimao": "\u4e03\u732b"}.get(s, s)
+                title = f"\ud83d\udcd6 [{tag}] {t} - {a}"
                 break
 
         self.content_title.setText(title)

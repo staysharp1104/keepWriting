@@ -28,6 +28,7 @@ def init_db():
         intro TEXT,
         category TEXT,
         word_count TEXT,
+        source TEXT DEFAULT 'fanqie',
         create_time TEXT
     )
     """)
@@ -59,9 +60,20 @@ def init_db():
         status TEXT,
         reader_count TEXT,
         category_label TEXT,
+        source TEXT DEFAULT 'fanqie',
         create_time TEXT
     )
     """)
+
+    # 兼容旧表：尝试添加 source 列（如果已存在则忽略）
+    try:
+        cursor.execute("ALTER TABLE books ADD COLUMN source TEXT DEFAULT 'fanqie'")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        cursor.execute("ALTER TABLE rank_books ADD COLUMN source TEXT DEFAULT 'fanqie'")
+    except sqlite3.OperationalError:
+        pass
 
     conn.commit()
     conn.close()
@@ -72,11 +84,13 @@ def save_book(book_info):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     book_info["create_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if "source" not in book_info:
+        book_info["source"] = "fanqie"
 
     cursor.execute("""
     REPLACE INTO books
-    (book_id, title, author, book_url, intro, category, word_count, create_time)
-    VALUES (:book_id, :title, :author, :book_url, :intro, :category, :word_count, :create_time)
+    (book_id, title, author, book_url, intro, category, word_count, source, create_time)
+    VALUES (:book_id, :title, :author, :book_url, :intro, :category, :word_count, :source, :create_time)
     """, book_info)
     conn.commit()
     conn.close()
@@ -102,30 +116,42 @@ def save_rank_book(book_info):
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
-    # 先删除同一本书的旧记录
-    cursor.execute("DELETE FROM rank_books WHERE book_id = ?", (book_info["book_id"],))
+    book_info["create_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if "source" not in book_info:
+        book_info["source"] = "fanqie"
+
+    # 先删除同来源同本书的旧记录
+    cursor.execute(
+        "DELETE FROM rank_books WHERE book_id = ? AND source = ?",
+        (book_info["book_id"], book_info["source"])
+    )
 
     cursor.execute("""
     INSERT INTO rank_books
-    (book_id, rank, title, author, book_url, description, status, reader_count, category_label, create_time)
-    VALUES (:book_id, :rank, :title, :author, :book_url, :description, :status, :reader_count, :category_label, :create_time)
-    """, {
-        **book_info,
-        "create_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    })
+    (book_id, rank, title, author, book_url, description, status, reader_count, category_label, source, create_time)
+    VALUES (:book_id, :rank, :title, :author, :book_url, :description, :status, :reader_count, :category_label, :source, :create_time)
+    """, book_info)
     conn.commit()
     conn.close()
 
 
-def get_rank_books():
+def get_rank_books(source=None):
     """获取排行榜书籍列表（按id降序即最新抓取排前面）"""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT book_id, rank, title, author, book_url, description, status, reader_count, category_label
-        FROM rank_books
-        ORDER BY id DESC
-    """)
+    if source:
+        cursor.execute("""
+            SELECT book_id, rank, title, author, book_url, description, status, reader_count, category_label, source
+            FROM rank_books
+            WHERE source = ?
+            ORDER BY id DESC
+        """, (source,))
+    else:
+        cursor.execute("""
+            SELECT book_id, rank, title, author, book_url, description, status, reader_count, category_label, source
+            FROM rank_books
+            ORDER BY id DESC
+        """)
     rows = cursor.fetchall()
     conn.close()
 
@@ -141,6 +167,7 @@ def get_rank_books():
             "status": row[6],
             "reader_count": row[7],
             "category_label": row[8],
+            "source": row[9],
         })
     return books
 
@@ -149,7 +176,7 @@ def get_all_books():
     """获取所有已保存书籍列表"""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT book_id, title, author FROM books ORDER BY create_time DESC")
+    cursor.execute("SELECT book_id, title, author, source FROM books ORDER BY create_time DESC")
     result = cursor.fetchall()
     conn.close()
     return result
@@ -162,6 +189,15 @@ def clean_all_data():
     cursor.execute("DELETE FROM chapters")
     cursor.execute("DELETE FROM books")
     cursor.execute("DELETE FROM rank_books")
+    conn.commit()
+    conn.close()
+
+
+def clear_rank_by_source(source):
+    """按来源清理排行榜缓存数据"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM rank_books WHERE source = ?", (source,))
     conn.commit()
     conn.close()
 
