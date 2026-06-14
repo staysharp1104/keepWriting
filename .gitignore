@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Config with sensitive keys (DO NOT commit)
+config.json
+
+# Font & temp
+/tmp/
+
+# Database
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Virtualenv
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
