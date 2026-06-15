@@ -25,6 +25,7 @@ config.json
 # Virtualenv
 .venv/
 venv/
+.py312/
 
 # OS
 .DS_Store

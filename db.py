@@ -65,6 +65,17 @@ def init_db():
     )
     """)
 
+    # 对话历史表
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS chat_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        book_id TEXT,
+        role TEXT,
+        content TEXT,
+        create_time TEXT
+    )
+    """)
+
     # 兼容旧表：尝试添加 source 列（如果已存在则忽略）
     try:
         cursor.execute("ALTER TABLE books ADD COLUMN source TEXT DEFAULT 'fanqie'")
@@ -225,3 +236,37 @@ def get_book_chapters(book_id):
     result = cursor.fetchall()
     conn.close()
     return result
+
+
+def save_chat(book_id, role, content):
+    """保存一条对话记录"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO chat_history (book_id, role, content, create_time) VALUES (?, ?, ?, ?)",
+        (book_id, role, content, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_chat_history(book_id):
+    """获取某本书的对话历史"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT role, content FROM chat_history WHERE book_id = ? ORDER BY id",
+        (book_id,)
+    )
+    result = cursor.fetchall()
+    conn.close()
+    return [(row[0], row[1]) for row in result]
+
+
+def clear_chat_history(book_id):
+    """清除某本书的对话历史"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM chat_history WHERE book_id = ?", (book_id,))
+    conn.commit()
+    conn.close()

@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 import sys
+import json
+import markdown
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QListWidget, QListWidgetItem, QTextEdit, QPushButton, QLabel,
@@ -7,11 +9,12 @@ from PyQt5.QtWidgets import (
     QFrame
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from db import init_db, get_all_books, get_book_chapters, get_rank_books, clean_all_data, clear_rank_by_source, get_book_info
+from db import init_db, get_all_books, get_book_chapters, get_rank_books, clean_all_data, clear_rank_by_source, get_book_info, save_chat, get_chat_history, clear_chat_history as db_clear_chat
 from crawler import crawl_rank_list, crawl_book_detail
 from crawlers.feilu import crawl_rank_list as feilu_rank_list, crawl_book_detail as feilu_book_detail
 from crawlers.qimao import crawl_rank_list as qimao_rank_list, crawl_book_detail as qimao_book_detail
 from llm_client import chat_stream, has_api_key, save_api_key
+from rag import index_book, search as rag_search, delete_book as rag_delete_book
 
 
 # ==================== 排行榜爬取线程 ====================
@@ -113,6 +116,7 @@ class MainWindow(QMainWindow):
         init_db()
         self.current_book_id = None
         self._chat_messages = []  # [(role, text), ...]
+        self._prompts = self._load_prompts()
 
         # 主布局
         main_widget = QWidget()
@@ -313,6 +317,20 @@ class MainWindow(QMainWindow):
         self.detail_text.setText("⏳ 正在清除旧数据并重新抓取排行榜...")
         self.start_crawl_fanqie()
 
+    @staticmethod
+    def _load_prompts():
+        """从 prompts.json 加载可配置 Prompt"""
+        try:
+            with open("prompts.json", "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {
+                "summary": "请对本书进行全面的总结，包括主要情节、核心冲突、故事走向和主题思想。",
+                "characters": "请分析本书中的主要角色，列出每个角色的性格特点、动机、成长变化及其在故事中的作用。",
+                "outline": "请提取本书的章节大纲和情节发展脉络，按时间线梳理故事结构。",
+                "report": "请生成一份完整的拆书报告，包含：1)书籍概要 2)主题分析 3)角色分析 4)情节结构分析 5)写作特点 6)核心价值。",
+            }
+
     def load_rank_books(self, source="fanqie"):
         """加载指定来源的排行榜缓存"""
         self.rank_list.clear()
@@ -445,10 +463,21 @@ class MainWindow(QMainWindow):
         book_id = item.data(Qt.UserRole)
         self.current_book_id = book_id
         self.show_book_content(book_id)
+        # 从数据库恢复对话历史
+        self._chat_messages = get_chat_history(book_id)
+        self._rebuild_chat_display()
 
     def on_book_crawled(self, book_info):
+        book_id = book_info["book_id"]
         self.load_saved_books()
-        self.show_book_content(book_info["book_id"])
+        self.show_book_content(book_id)
+        # 清除旧对话历史并建立 RAG 索引
+        db_clear_chat(book_id)
+        rag_delete_book(book_id)
+        chapters = get_book_chapters(book_id)
+        if chapters:
+            index_book(book_id, chapters)
+        self._chat_messages = []
 
     def show_book_content(self, book_id):
         """展示书籍全部章节内容"""
@@ -496,21 +525,37 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "设置成功", "DeepSeek API Key 已保存！")
             self.append_chat_message("系统", "API Key 已配置，可以开始使用了。")
 
-    def build_book_context(self):
-        """构建当前书籍的上下文（整本书内容）"""
+    def build_book_context(self, query=""):
+        """基于 RAG 检索构建上下文（只包含相关段落，非全本）"""
         if not self.current_book_id:
             return None
 
         book_info = get_book_info(self.current_book_id)
-        chapters = get_book_chapters(self.current_book_id)
-
-        if not book_info or not chapters:
+        if not book_info:
             return None
 
         context = f"书籍：《{book_info['title']}》 - {book_info['author']}\n\n"
-        context += "以下是本书前{}章的全部内容：\n\n".format(len(chapters))
-        for idx, ct, content in chapters:
-            context += f"--- 第{idx}章 {ct} ---\n{content}\n\n"
+
+        # 尝试 RAG 检索
+        if query:
+            results = rag_search(self.current_book_id, query, top_k=3)
+            if results:
+                context += "以下是书中与问题相关的段落：\n\n"
+                for text, chap_idx, chap_title, score in results:
+                    context += f"[第{chap_idx}章 {chap_title}] (相关度: {score:.2f})\n{text}\n\n"
+                return context
+
+        # 回退：书短时返回全文
+        chapters = get_book_chapters(self.current_book_id)
+        if not chapters:
+            return None
+
+        if len(chapters) <= 3:
+            context += "以下是本书全部内容：\n\n"
+            for idx, ct, content in chapters:
+                context += f"--- 第{idx}章 {ct} ---\n{content}\n\n"
+        else:
+            context += "本书共 {} 章，请基于全书内容回答。".format(len(chapters))
         return context
 
     def append_chat_message(self, role, text):
@@ -537,11 +582,13 @@ class MainWindow(QMainWindow):
         # 清空输入
         self.chat_input.clear()
 
+        # 保存用户消息到数据库
+        save_chat(self.current_book_id, "user", text)
         # 追加用户消息
         self.append_chat_message("user", text)
 
-        # 构建上下文
-        context = self.build_book_context()
+        # 基于 RAG 构建上下文（传入用户问题）
+        context = self.build_book_context(query=text)
         if not context:
             self.append_chat_message("系统", "无法获取书籍内容，请确认已成功拆书。")
             return
@@ -577,7 +624,7 @@ class MainWindow(QMainWindow):
         self._rebuild_chat_display()
 
     def _rebuild_chat_display(self):
-        """根据 _chat_messages 列表重建聊天显示区"""
+        """根据 _chat_messages 列表重建聊天显示区（Markdown 渲染）"""
         self.chat_history.clear()
         for role, text in self._chat_messages:
             if role == "user":
@@ -588,17 +635,25 @@ class MainWindow(QMainWindow):
                 color = "#1a6bff"
                 if not text:
                     text = "思考中..."
+                else:
+                    # Markdown 渲染
+                    text = markdown.markdown(text, extensions=["fenced_code", "codehilite"])
             else:
                 prefix = role
                 color = "#999"
-            html = f'<p style="margin:8px 0;"><b style="color:{color};">{prefix}:</b> {text}</p>'
+            if role == "assistant" and text and text != "思考中...":
+                html = f'<div style="margin:8px 0;padding:8px;background:#f8f9ff;border-radius:6px;"><b style="color:{color};">{prefix}:</b><br>{text}</div>'
+            else:
+                html = f'<div style="margin:8px 0;"><b style="color:{color};">{prefix}:</b> {text}</div>'
             self.chat_history.append(html)
         # 自动滚动到底部
         scrollbar = self.chat_history.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
     def on_chat_finished(self):
-        """LLM 响应完成"""
+        """LLM 响应完成 - 保存到数据库"""
+        if self.current_book_id and self._current_response:
+            save_chat(self.current_book_id, "assistant", self._current_response)
         self.set_chat_buttons_enabled(True)
 
     def on_chat_error(self, msg):
@@ -616,7 +671,7 @@ class MainWindow(QMainWindow):
         self.chat_input.setEnabled(enabled)
 
     def on_quick_action(self, action):
-        """快捷按钮点击处理"""
+        """快捷按钮点击处理（从 prompts.json 加载）"""
         if not has_api_key():
             QMessageBox.warning(self, "未配置 API Key",
                                 "请先点击「设置 API Key」按钮输入你的 DeepSeek 密钥。")
@@ -627,13 +682,10 @@ class MainWindow(QMainWindow):
                                 "请先在左侧双击一本已拆书籍后再使用快捷分析。")
             return
 
-        prompts = {
-            "总结全书": "请对本书进行全面的总结，包括主要情节、核心冲突、故事走向和主题思想。",
-            "分析角色": "请分析本书中的主要角色，列出每个角色的性格特点、动机、成长变化及其在故事中的作用。",
-            "提取大纲": "请提取本书的章节大纲和情节发展脉络，按时间线梳理故事结构。",
-            "拆书报告": "请生成一份完整的拆书报告，包含：1)书籍概要 2)主题分析 3)角色分析 4)情节结构分析 5)写作特点 6)核心价值。",
-        }
-        prompt = prompts.get(action, f"请分析本书，{action}")
+        # 从 prompts.json 获取模板（支持用户自定义）
+        action_key = {"总结全书": "summary", "分析角色": "characters",
+                       "提取大纲": "outline", "拆书报告": "report"}.get(action, "summary")
+        prompt = self._prompts.get(action_key, action)
         self.chat_input.setText(prompt)
         self.on_send_message()
 
